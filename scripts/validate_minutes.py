@@ -958,6 +958,31 @@ def validate(path, source_text=None, strict=False):
         else:
             ok("决策句式", f"{len(decisions)} 条均为肯定表述")
 
+        # 决策强度与技术动作（公文实务口径）：「同意」与「原则同意」、「决定」与「要求」
+        # 在执行上分量不同，写错直接影响落地。两条硬约束：
+        #   ① 「原则同意」必须带后续动作（修改/完善/调整/再报/印发/提交），否则读者
+        #      不知道要不要改、改完交给谁；
+        #   ② 「暂缓」必须带下一步（论证/研究/补充/重新提交/下次会议），否则等于没结论。
+        # 只对含明确强度词的条目判，普通「决定…」不附加要求。
+        PRINCIPLED_RE = re.compile(r"原则同意|原则通过")
+        PRINCIPLED_FOLLOW = re.compile(r"修改|完善|调整|再报|印发|提交|报请|按.{0,6}意见")
+        # 「暂缓/缓议」是未决状态，必须交代下一步；「不同意/不予同意」本身就是终局结论，
+        # 不强制带动作（硬要求会逼作者画蛇添足），单独分开判。
+        DEFER_RE = re.compile(r"暂缓|暂不|缓议")
+        DEFER_FOLLOW = re.compile(r"论证|研究|补充|重新提交|下次会议|另行|进一步")
+        soft = []
+        for d in decisions:
+            body_d = split_decision_source(d)[0]
+            if PRINCIPLED_RE.search(body_d) and not PRINCIPLED_FOLLOW.search(body_d):
+                soft.append(f"「原则同意」缺后续动作：{body_d[:28]}")
+            elif DEFER_RE.search(body_d) and not DEFER_FOLLOW.search(body_d):
+                soft.append(f"「暂缓」缺下一步：{body_d[:28]}")
+        if soft:
+            warn("决策强度", "以下条目强度表述不完整（原则同意须带修改完善动作，暂缓须带下一步）："
+                 + "；".join(soft[:3]))
+        elif decisions:
+            ok("决策强度", f"{len(decisions)} 条强度表述完整")
+
     if is_formal:
         # 正式会议多一个法定要素节：只要求它存在且不是空壳，不逐项验票数格式
         # （各组织章程字段写法差异大，硬套格式会误判）。
@@ -1250,6 +1275,45 @@ def validate(path, source_text=None, strict=False):
             warn("出处溯源", "以下出处无法在源材料中找到：" + "、".join(bad_src[:5]))
         elif anchored:
             ok("出处溯源", f"{len(anchored)} 条出处均可在源材料中找到")
+
+        # ---- 决策双锚：行号 + 逐字片段 ----
+        # 为什么单列一项：待办有出处门禁，决策没有——`split_decision_source` 只把
+        # 「出处：…」拆进 JSON 的 source 字段，从未核对它是否真在原文、是否真在那一行。
+        # 决策是最先被读、也最容易被「合理推断」出来的部分，没有锚点等于没有依据。
+        # 判定分三级：
+        #   ① 锚点写「L42「片段」」→ 行号须存在、片段须是该行子串；片段在源文别处出现
+        #      但不在该行 → 判「锚点错位」FAIL（引文真、位置假，比编造更难发现）；
+        #   ② 锚点只写时间戳或片段 → 沿用出处溯源的子串匹配，通过即算有锚点；
+        #   ③ 完全没有锚点 → WARN，提示补；旧稿缺锚点不判 FAIL，避免存量稿集体变红。
+        decision_entries = [split_decision_source(d) for d in decisions]
+        no_anchor, misplaced = [], []
+        for text_d, anchor_d in decision_entries:
+            if not anchor_d:
+                no_anchor.append(text_d[:24])
+                continue
+            m_line = re.search(r"\bL(\d+)\b", anchor_d)
+            if m_line:
+                lineno = int(m_line.group(1))
+                src_lines = src.splitlines()
+                if lineno < 1 or lineno > len(src_lines):
+                    misplaced.append(f"L{lineno} 超出原文行数（共 {len(src_lines)} 行）：{text_d[:20]}")
+                    continue
+                quote = re.search(r"[「“\"]([^」”\"]{4,})[」”\"]", anchor_d)
+                if quote:
+                    q = norm_anchor(quote.group(1))
+                    if q not in norm_anchor(src_lines[lineno - 1]):
+                        # 片段在别处出现 → 锚点行号写错；哪儿都没有 → 引文本身编造
+                        if q in norm_anchor(src):
+                            misplaced.append(f"L{lineno} 片段实际不在该行：{text_d[:20]}")
+                        else:
+                            misplaced.append(f"L{lineno} 片段在原文中不存在：{text_d[:20]}")
+        if misplaced:
+            bad("决策锚点", "以下决策的出处锚点不成立：" + "；".join(misplaced[:3]))
+        elif any(a for _, a in decision_entries):
+            ok("决策锚点", f"{sum(1 for _, a in decision_entries if a)} 条决策锚点均成立")
+        if no_anchor and not misplaced:
+            warn("决策锚点", f"{len(no_anchor)} 条决策未标出处，建议补「（出处：L42「原文片段」）」："
+                 + "；".join(no_anchor[:3]))
 
         # 说话人归属（语义层的第一项下沉）：出处引文能定位到某段，而该段说话人与
         # 责任人不是同一人时提示。误报来源明确——同一人跨段发言、责任人由他人代派、
@@ -1674,6 +1738,48 @@ def selftest():
         clean_no_warn = not any(r[0] == "WARN" and r[1] == "文体" for r in res_clean)
         print(f"[{'PASS' if clean_no_warn else 'FAIL'}] 纪要体正文不得被文体规则误报")
         ok &= clean_no_warn
+
+        # 决策强度：原则同意缺后续动作、暂缓缺下一步，都必须告警；补齐后不得再报。
+        weak_src = "会议原则同意该方案。会议暂缓实施其他事项。"
+        weak_doc = SELFTEST_OK.replace("决定采用方案 A 上线。", "会议原则同意该方案。")
+        wp = Path(td) / "weak_strength.md"
+        wp.write_text(weak_doc, encoding="utf-8")
+        _, res_w = validate(wp, source_text=weak_src)
+        caught_w = any(r[0] == "WARN" and r[1] == "决策强度" for r in res_w)
+        print(f"[{'PASS' if caught_w else 'FAIL'}] 「原则同意」缺后续动作应被告警")
+        ok &= caught_w
+        fixed_doc = SELFTEST_OK.replace(
+            "决定采用方案 A 上线。",
+            "会议原则同意该方案，请按会议意见修改完善后印发。")
+        fp = Path(td) / "fixed_strength.md"
+        fp.write_text(fixed_doc, encoding="utf-8")
+        _, res_f = validate(fp, source_text=weak_src)
+        fixed_clean = not any(r[0] == "WARN" and r[1] == "决策强度" for r in res_f)
+        print(f"[{'PASS' if fixed_clean else 'FAIL'}] 补齐后续动作后不得再报决策强度")
+        ok &= fixed_clean
+
+        # 决策双锚：行号写错（片段在原文别处）必须判 FAIL；行号正确不得报。
+        anchor_src = "第一行无关内容。\n第二行：决定采用方案 A 上线。\n第三行其他。"
+        bad_anchor = SELFTEST_OK.replace(
+            "决定采用方案 A 上线。",
+            "决定采用方案 A 上线。（出处：L1「决定采用方案 A 上线」）")
+        ap = Path(td) / "bad_anchor.md"
+        ap.write_text(bad_anchor, encoding="utf-8")
+        _, res_a = validate(ap, source_text=anchor_src)
+        caught_a = any(r[0] == "FAIL" and r[1] == "决策锚点" for r in res_a)
+        print(f"[{'PASS' if caught_a else 'FAIL'}] 决策锚点行号错位应被判 FAIL")
+        ok &= caught_a
+        good_anchor = SELFTEST_OK.replace(
+            "决定采用方案 A 上线。",
+            "决定采用方案 A 上线。（出处：L2「决定采用方案 A 上线」）")
+        gp = Path(td) / "good_anchor.md"
+        gp.write_text(good_anchor, encoding="utf-8")
+        _, res_g = validate(gp, source_text=anchor_src)
+        # 只排除 FAIL/WARN：锚点正确时也会产出一条 PASS 记录，
+        # 用 not any(r[1]=="决策锚点") 会把通过记录本身算成问题（与文体用例同一坑）。
+        good_clean = not any(r[0] in ("FAIL", "WARN") and r[1] == "决策锚点" for r in res_g)
+        print(f"[{'PASS' if good_clean else 'FAIL'}] 锚点正确时不得报决策锚点")
+        ok &= good_clean
 
         # 未识别的二级标题必须被点名：静默吞掉会让「这一节整段不见」以 PASS 交出。
         # 反例用「把待定与开放问题改写成风险分析」——它落在可选节位置，缺节告警不会触发，
