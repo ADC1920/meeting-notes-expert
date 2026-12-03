@@ -515,6 +515,28 @@ def main():
                 shd = hdr_cell._tc.find(_qn("w:tcPr")).find(_qn("w:shd"))
                 check("表头行有底纹", shd is not None and shd.get(_qn("w:fill")) == "F2F2F2",
                       "未找到 w:shd 或填充色不符")
+
+                # --no-shade 必须真的去掉底纹：enterprise-doc 的版式断言要求表格无底色，
+                # 这个开关是「纪要可读性」与「严格版式合规」之间的出口（实测长期一条 FAIL）
+                nofix = td / "tbl-noshade.docx"
+                r4 = subprocess.run(
+                    [sys.executable, str(SCRIPTS / "fix_minutes_docx.py"),
+                     str(tbl_doc), str(nofix), "--no-shade"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace")
+                check("--no-shade 退出码 0", r4.returncode == 0, r4.stderr[:160])
+                if nofix.is_file():
+                    _n = Document(str(nofix))
+                    _tcPr = _n.tables[0].rows[0].cells[0]._tc.find(_qn("w:tcPr"))
+                    _shd = _tcPr.find(_qn("w:shd")) if _tcPr is not None else None
+                    check("--no-shade 去掉表头底纹", _shd is None,
+                          f"仍有 w:shd 填充 {_shd.get(_qn('w:fill')) if _shd is not None else '-'}")
+                    # 关底纹不能连带关掉跨页重复与固定列宽
+                    _trPr = _n.tables[0].rows[0]._tr.get_or_add_trPr()
+                    check("--no-shade 仍保留表头跨页重复",
+                          _trPr.find(_qn("w:tblHeader")) is not None, "缺 tblHeader")
+                    _w = [c.width.cm for c in _n.tables[0].columns]
+                    check("--no-shade 仍固定列宽",
+                          len(_w) == 7 and sum(_w) > 14.0, f"合计 {sum(_w):.2f}")
         except ImportError:
             check("fix_minutes_docx 栏宽与底纹（python-docx 缺失，跳过）", True)
 

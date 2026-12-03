@@ -4,6 +4,7 @@
 用法：
     python fix_minutes_docx.py <in.docx> <out.docx>
     python fix_minutes_docx.py <in.docx> <out.docx> --widths 1.15,5.5,2.1,2.2,1.5,3.47
+    python fix_minutes_docx.py <in.docx> <out.docx> --no-shade
 
 纸型（A4）与 `**加粗**` 已由 article-format v1.5.1 在上游处理，本脚本只修表格：
   1. 固定列宽——纪要表（7 列默认，含状态列；6 列旧件与 8 列变体也认）用实测通过的一组比例；
@@ -13,6 +14,10 @@
      （如「序号」）首行内容被挤出单元格裁切
   3. 行禁止跨页断行（cantSplit）、表头行跨页重复（tblHeader）
   4. 表头行加浅灰底纹（v1.18.1）——七列全是字，同色时读者要数到第三行才认出表头
+
+`--no-shade` 关掉第 4 项。企业的 `enterprise-doc` profile 要求表格无底色，
+`verify_article_style.py` 会因此判一条 FAIL「表0 无底色/隔行着色」。这项底纹是
+纪要为可读性刻意加的，不是错误；需要严格通过版式断言时加 --no-shade 出无底纹版。
 """
 
 import copy
@@ -100,8 +105,8 @@ def zero_cell_indent(table):
     return cleared
 
 
-def fix_table(table, widths_cm):
-    """固定列宽 + 缩进清零 + 禁止跨页断行 + 表头重复。返回处理行数。"""
+def fix_table(table, widths_cm, shade=True):
+    """固定列宽 + 缩进清零 + 禁止跨页断行 + 表头重复（+ 可选表头底纹）。返回处理行数。"""
     table.autofit = False          # 固定布局，防 WPS/Word 自动重算列宽
 
     tblPr = table._tbl.tblPr
@@ -132,7 +137,8 @@ def fix_table(table, widths_cm):
     if trPr.find(qn("w:tblHeader")) is None:
         _insert_ordered(trPr, OxmlElement("w:tblHeader"),
                         ("w:jc", "w:tblCellSpacing", "w:ins", "w:del", "w:trPrChange"))
-    shade_header_row(table)
+    if shade:
+        shade_header_row(table)
     return len(table.rows)
 
 
@@ -176,6 +182,7 @@ def parse_widths(arg):
 def main(argv):
     args = [a for a in argv if not a.startswith("--")]
     explicit = None
+    shade = "--no-shade" not in argv
     for i, a in enumerate(argv):
         if a == "--widths" and i + 1 < len(argv):
             explicit = parse_widths(argv[i + 1])
@@ -204,14 +211,15 @@ def main(argv):
                 widths = base
         else:
             widths = _proportional_widths(table, total)
-        rows = fix_table(table, widths)
+        rows = fix_table(table, widths, shade=shade)
         reports.append(f"表{idx}（{ncols} 列 {rows} 行）列宽 "
                        + "/".join(f"{w:.2f}" for w in widths))
     doc.save(dst)
     print(f"已修复 {src} -> {dst}")
     for line in reports:
         print("  " + line)
-    print("  单元格首行缩进清零、行禁止跨页断行、表头跨页重复与底纹")
+    print("  单元格首行缩进清零、行禁止跨页断行、表头跨页重复"
+          + ("与底纹" if shade else "（底纹已按 --no-shade 关闭）"))
     return 0
 
 

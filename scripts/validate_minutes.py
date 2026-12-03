@@ -193,6 +193,23 @@ SOURCE_RE = re.compile(r"出处[：:]\s*([^；;|]+)")
 STRENGTH_RE = re.compile(r"强度[：:]\s*([^\s；;|、，。]+)")
 # 正式会议的待办需回指所执行的动议编号（SKILL.md「正式会议法定要素节」）。
 MOTION_RE = re.compile(r"动议\s*([0-9]+|[一二三四五六七八九十]+)")
+# 源材料里的发言时间戳。两种形态都要认：`mm:ss` 与超 1 小时的 `h:mm:ss`
+# （转写管线 v2.7 起长素材用后者，旧形态继续兼容——历史归档件重跑不能集体失配）。
+# 用 TS_PATTERN 拼各处正则，避免同一口径散落四五份、改一处漏三处。
+TS_PATTERN = r"(?:(\d{1,2}):)?(\d{1,3}):([0-5]\d)"
+TS_BRACKET_RE = re.compile(rf"\[{TS_PATTERN}(?:-{TS_PATTERN})?\]")
+TS_LOOSE_RE = re.compile(rf"[（(]?{TS_PATTERN}(?:-{TS_PATTERN})?[）)]?")
+
+
+def _ts_seconds(m, first=1):
+    """从 TS_PATTERN 的匹配里取秒数；first 指定三元组起始下标。
+
+    两种形态靠「小时位是否为 None」区分：`[1:52:09]` 的小时是 1，`[52:09]` 是 None。
+    """
+    h, mi, s = m.group(first), m.group(first + 1), m.group(first + 2)
+    return int(h or 0) * 3600 + int(mi) * 60 + int(s)
+
+
 # 通用总结的行动事项表沿用同一套列（访谈/播客常无状态，缺失只提示不判错）。
 GENERIC_TIMESTAMP_RE = re.compile(r"^\s*(\d{1,2}):([0-5]\d)")
 # 术语定义句式：讲座里引入术语时「X 是指」「所谓 X」「X 的定义是」。
@@ -1308,11 +1325,11 @@ def validate(path, source_text=None, strict=False):
         src = source_text
         # 源文里的 [00:12] 时间戳要先剥掉：不剥的话「12」会进源数字集合，
         # 纪要里编造的「12 台」正好命中、查不出来（实测）
-        src_clean = re.sub(r"\[\d{1,3}:\d{2}(?:-\d{1,3}:\d{2})?\]", " ", src)
+        src_clean = TS_BRACKET_RE.sub(" ", src)
         src_nums = {re.sub(r"[,\s]", "", x).rstrip("%％") for x in NUM_RE.findall(src_clean)}
         # 受检稿同样剥时间戳：会议纪要本不该有，但通用总结（播客章节、讲座术语）
         # 按规范要保留时刻，不剥就会把 00/01/20 这类时刻数字当成编造（实测告警）。
-        body_for_nums = re.sub(r"[(（]?\d{1,3}:\d{2}(?:-\d{1,3}:\d{2})?[)）]?", " ", body)
+        body_for_nums = TS_LOOSE_RE.sub(" ", body)
         # 行首的列表序号也不是事实数据：决策列表的「1.」「2.」会被当成编造数字（实测）。
         # 只剥行首带标点的序号，不剥行内数字——「共 3 项」这种是正文事实，要保留。
         body_for_nums = re.sub(r"(?m)^\s*\d+[.、)]\s+", "", body_for_nums)
@@ -1517,14 +1534,14 @@ def _segment_speakers(src):
     后者取括号里的真名——纪要正文用的是真名，按标签「说话人1」比对必然错配。
     """
     out = []
-    for m in re.finditer(r"\[(\d{1,3}):(\d{2})(?:-\d{1,3}:\d{2})?\]\s*([^：:\n]{1,20})[：:]", src):
-        label = m.group(3).strip()
+    for m in re.finditer(rf"\[{TS_PATTERN}\]\s*([^：:\n]{{1,20}})[：:]", src):
+        label = m.group(4).strip()
         alias = re.search(r"[（(]\s*([^）)]{1,20})\s*[）)]", label)
         if alias:
             label = alias.group(1).strip()
         else:
             label = re.sub(r"^说话人\s*\d+\s*", "", label).strip() or label
-        out.append((int(m.group(1)) * 60 + int(m.group(2)), label))
+        out.append((_ts_seconds(m), label))
     return out
 
 
@@ -1541,10 +1558,10 @@ def _speaker_of_anchor(anchor, seg_speakers):
     """
     if not seg_speakers or not anchor:
         return ""
-    m = re.search(r"(\d{1,3}):(\d{2})", anchor)
+    m = TS_LOOSE_RE.search(anchor)
     if not m:
         return ""
-    t = int(m.group(1)) * 60 + int(m.group(2))
+    t = _ts_seconds(m)
     best = ""
     for ts, spk in seg_speakers:
         if ts <= t:
@@ -1565,16 +1582,16 @@ def _check_generic_machine_items(sections, source_text, warn, ok, bad=None):
         rows = [ln for ln in body_ts.splitlines() if ln.strip()]
         stamps = []
         for ln in rows:
-            m = re.search(r"(\d{1,3}):([0-5]\d)", ln)
+            m = TS_LOOSE_RE.search(ln)
             if m:
-                stamps.append((int(m.group(1)) * 60 + int(m.group(2)), ln.strip()))
+                stamps.append((_ts_seconds(m), ln.strip()))
         if stamps and stamps[0][0] != 0:
             (bad or warn)("章节时间戳", f"首条章节不是 0:00，实为 {stamps[0][1][:20]}")
         elif stamps:
             ok("章节时间戳", f"{len(stamps)} 条章节时刻齐备")
         if stamps and source_text:
-            src_ts = {int(m.group(1)) * 60 + int(m.group(2))
-                      for m in re.finditer(r"\[(\d{1,3}):([0-5]\d)", source_text)}
+            src_ts = {_ts_seconds(m)
+                      for m in re.finditer(rf"\[{TS_PATTERN}", source_text)}
             if src_ts:
                 off = [f"{t // 60}:{t % 60:02d}" for t, ln in stamps if t not in src_ts]
                 if off:
