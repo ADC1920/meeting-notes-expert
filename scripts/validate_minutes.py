@@ -862,6 +862,47 @@ def validate(path, source_text=None, strict=False):
         else:
             ok("禁用标注", "无待确认/存疑类标注")
 
+    # ---- 文体判据：会议内容是否写成了「会议总结」----
+    # 为什么需要这一项：结构校验只能证明「章节齐、字段全」，证明不了正文是纪要体。
+    # 实测最坏形态是通篇「某人说明了…」「某人认为…」，章节与待办全对、照样通过
+    # 所有既有断言，但读者拿到的是一份会议过程记录而不是纪要。
+    # 判据取两个可机检特征，都只对会议类骨架生效：
+    #   ① 会议作主语的句子占比过低 —— 纪要的每个议题都该有「会议听取/认为/议定」；
+    #   ② 逐段点名发言人的句式 —— 「〈某人〉说明了/认为/提出」，是总结体的典型标记。
+    # 只出 WARN 不判 FAIL：口语会议里交代信息来源时出现人名是合理的（「会议听取了
+    # 张三关于××的汇报」），机械判 FAIL 会逼人删掉必要的主体信息。
+    if not is_generic and not (is_retro or is_standup):
+        content_body = section_text(sections.get("会议内容", []))
+        if content_body.strip():
+            sentences = [s for s in re.split(r"[。；\n]", content_body) if len(s.strip()) >= 8]
+            # 会议主体不只有「会议」二字：两人通话类按 SKILL.md「小范围沟通的变通」
+            # 用「沟通明确/双方确认/经沟通」，与「会议听取了」等价，都算主体句。
+            meeting_led = [s for s in sentences
+                           if re.search(r"会议|沟通明确|双方确认|经沟通|本次通话", s[:12])]
+            thirds = max(1, len(sentences) // 3)
+            # 总结体标记：(说话人N|人名) + 评价/陈述动词。人名用 2-4 字中文占位，
+            # 排除「会议」本身与常见非人名词（公司/部门/政府）。
+            speaker_led = re.findall(
+                r"(?:^|[。；\n])\s*(说话人\s*\d+|[\u4e00-\u9fa5]{2,4})\s*"
+                r"(?:系统说明了|说明了|认为|提出|指出|判断|强调|表示|补充|随即提出)",
+                content_body)
+            # 人名正则会把「马律师的」这类尾巴一起吞进来，去掉句末结构助词再比对
+            speaker_led = [re.sub(r"[的]$", "", s) for s in speaker_led]
+            speaker_led = [s for s in speaker_led
+                           if not re.search(r"会议|公司|部门|政府|单位|集团|小组", s)]
+            if len(speaker_led) >= 3 and len(meeting_led) < thirds:
+                warn("文体", f"「会议内容」疑似写成会议总结：以发言人为主语的句子 {len(speaker_led)} 处"
+                             f"（如「{speaker_led[0]} 认为…」），而「会议…」句仅 {len(meeting_led)} 处。"
+                             f"纪要以会议为主体记认定结果，不按发言逐段铺陈")
+            elif len(sentences) >= 6 and not meeting_led:
+                # 短稿不判：三两句的会议内容写「讨论后确定采用方案 A」是合格的，
+                # 硬要求出现「会议…」句式会误伤。只有篇幅够长、却通篇不见会议主体，
+                # 才说明叙述视角跑偏了。
+                warn("文体", f"「会议内容」{len(sentences)} 句未见「会议听取了/认为/议定」类句式，"
+                             "确认是否写成了逐段复述发言的总结体")
+            else:
+                ok("文体", f"「会议…」句 {len(meeting_led)} 处，无逐段点名发言人的总结体特征")
+
     decisions = collect_decisions(sections.get("关键决策", []))
     if is_layered:
         # 完整分层版把决策写进「会议决策摘要」的 1.2 节，不在独立章节里。
@@ -1291,7 +1332,16 @@ def _segment_speakers(src):
 
 
 def _speaker_of_anchor(anchor, seg_speakers):
-    """按出处锚点找对应段的说话人。锚点是时间戳时取最近的前一段。"""
+    """按出处锚点找对应段的说话人。锚点是时间戳时取起点不晚于锚点的最后一段。
+
+    为什么不能给容差：旧实现用 `ts <= t + 1`，把锚点之后 1 秒内开始的段落也算进来。
+    会议转写换人紧凑时（实测 37:35 邵总承接发言、37:36 董事长应答），锚在 37:35
+    会取到 37:36 的董事长，产出「责任人与出处段说话人不同」的假阳性——实测一份
+    五方磋商纪要的 3 条归属告警全部由此产生，逐条回原文核对均为误报。
+
+    锚点语义是「这段话出现在哪个时刻」，所以只认起点 ≤ 锚点的段；同一时刻有多段时
+    取列表中靠后的那段（转写按时间排序，同秒内后出现的才是实际承接者）。
+    """
     if not seg_speakers or not anchor:
         return ""
     m = re.search(r"(\d{1,3}):(\d{2})", anchor)
@@ -1300,7 +1350,7 @@ def _speaker_of_anchor(anchor, seg_speakers):
     t = int(m.group(1)) * 60 + int(m.group(2))
     best = ""
     for ts, spk in seg_speakers:
-        if ts <= t + 1:
+        if ts <= t:
             best = spk
         else:
             break
@@ -1595,6 +1645,35 @@ def selftest():
         caught6 = any(r[0] == "WARN" and r[1] == "数字溯源" for r in res6)
         print(f"[{'PASS' if caught6 else 'FAIL'}] 时间戳不得为编造数字背书")
         ok &= caught6
+
+        # 文体判据双向验证：总结体必须被抓、纪要体不得误报。
+        # 正向：把会议内容改成逐段点名发言人的写法，应出 WARN「文体」。
+        # 反向：标准样例本身必须不出这条 WARN——否则规则一旦过宽，每份稿都会中招，
+        # 使用者很快就会学会忽略它，这条校验等于失效。
+        summary_style = re.sub(
+            r"## 会议内容.*?(?=\n## |\Z)",
+            "## 会议内容\n\n"
+            "### 项目进展\n\n"
+            "张三说明了本季度的推进情况，认为进度符合预期。\n\n"
+            "李四指出预算存在缺口，提出需要追加投入。\n\n"
+            "王五强调风险尚未评估，表示要在下周补齐。\n",
+            SELFTEST_OK, flags=re.S)
+        ssp = Path(td) / "summary_style.md"
+        ssp.write_text(summary_style, encoding="utf-8")
+        rc7, res7 = validate(ssp)
+        caught7 = any(r[0] == "WARN" and r[1] == "文体" for r in res7)
+        print(f"[{'PASS' if caught7 else 'FAIL'}] 写成会议总结的正文应被告警")
+        ok &= caught7
+        # 反向验证用独立的干净稿重跑一次，不复用上面任意一块的 res——
+        # 那几块的稿件被刻意改坏过，拿来判「是否误报」本身就不成立（实测踩到）。
+        clean_path = Path(td) / "clean_for_style.md"
+        clean_path.write_text(SELFTEST_OK, encoding="utf-8")
+        _, res_clean = validate(clean_path)
+        # 只排除 WARN：PASS 时也会产出一条名为「文体」的通过记录，
+        # 用 not any(...) 会把正常的通过记录也算成误报（实测踩到）。
+        clean_no_warn = not any(r[0] == "WARN" and r[1] == "文体" for r in res_clean)
+        print(f"[{'PASS' if clean_no_warn else 'FAIL'}] 纪要体正文不得被文体规则误报")
+        ok &= clean_no_warn
 
         # 未识别的二级标题必须被点名：静默吞掉会让「这一节整段不见」以 PASS 交出。
         # 反例用「把待定与开放问题改写成风险分析」——它落在可选节位置，缺节告警不会触发，

@@ -247,4 +247,4 @@ python -I tests/test_all.py
 
 ## 版本
 
-当前 v1.18.1。变更历史见 `CHANGELOG.md`。
+当前 v1.19.0。变更历史见 `CHANGELOG.md`。
