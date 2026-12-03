@@ -132,6 +132,26 @@ MEETING_SUB_SECTIONS = (FORMAL_EXTRA + RETRO_REQUIRED + STANDUP_REQUIRED
 LAYERED_MARKERS = tuple(_KINDS["layered"].get("markers", []))
 LAYERED_REQUIRED = _kind_required("layered")
 LAYERED_OPTIONAL = list(_KINDS["layered"].get("optional", []))
+# 公文式纪要（党政/国企）：结论嵌在议题条内、分工用「单位+要」行文，不设决策节与待办表。
+# 依据常熟第71次 / 苏州第28次 / 太仓第23号三份公开常务会议纪要，结构完全一致。
+GOV_REQUIRED = _kind_required("gov")
+GOV_OPTIONAL = list(_KINDS["gov"].get("optional", []))
+GOV_SECTIONS = GOV_REQUIRED + GOV_OPTIONAL
+# 议题条内「（一）」的结论句式：公文纪要的唯一硬骨架。缺这个说明写成了记叙文。
+# 覆盖真实样本里出现过的变体（常熟/苏州/太仓三份常务会纪要）：单主体「会议听取了」、
+# 多主体「会议分别听取了」、审议类「原则同意/同意」、部署类「会议议定/决定」。
+GOV_VERDICT_RE = re.compile(
+    r"^[（(][一二三四五六七八九十]+[）)]\s*(会议(分别)?听取了|会议议定|会议决定|"
+    r"原则同意|基本同意|同意|不同意|暂缓)")
+# 议题块内任意位置的结论词：真实纪要里结论不总在行首，有两种常见变体（苏州第28次实录）：
+#   ① 无「（一）」编号，正文直接以「原则同意…」起行（十二、十三议题）；
+#   ② 「（一）吴庆文市长就…进行了调度部署。会议指出，要…」——结论在第二句。
+GOV_VERDICT_ANY_RE = re.compile(
+    r"(会议(分别)?听取了|会议议定|会议决定|原则同意|基本同意|会议指出|会议同意|暂缓)")
+# 承办句：「〈单位〉要…」或「由〈单位〉牵头/负责」。公文靠这个承载 owner，没有 owner 列。
+GOV_ASSIGN_RE = re.compile(
+    r"(?:由)?[\u4e00-\u9fa5]{2,12}(?:局|办|委|街道|镇|部门|单位|专班|中心|集团|公司|政府)"
+    r"(?:要|牵头|负责)")
 FORBIDDEN = ["待确认", "存疑", "转写亦作", "不确定标注"]
 # 「未提供」「材料未提及」与「待确认」同属禁用标注：材料缺就整行省略，不交代缺口。
 # 「材料未记录」不在此列——它是结构性槽位（法定人数/表决票数/复盘原定目标）的合法写法。
@@ -323,6 +343,55 @@ ORG_SUFFIX_LIST = ("部", "组", "科", "司", "处", "室", "中心", "团队",
 
 
 # ---------- 解析 ----------
+def normalize_gov_source(text):
+    """把公文式纪要的行文序号提成 Markdown 标题，供分节解析。
+
+    为什么需要这一步：真实党政/国企纪要没有 `##` 标题，结构靠「一、」「（一）」行文序号
+    承载（三份公开常务会纪要全部如此：常熟第71次、苏州第28次、太仓第23号）。
+    直接喂 split_sections 会切出 0 个章节，落进 meeting 骨架后报「缺会议结论/会议内容」
+    而 FAIL——实测确认。
+
+    转换规则（只在检测到「会议议定」类承转句时启用，普通稿不受影响）：
+      「会议议定以下事项：」→ `## 会议议定事项`
+      「一、听取…」「二、审议《…》」→ `### 一、…`（保留序号，便于回指）
+      「（一）…」不动，仍属该议题节的正文，由 gov 校验按行解析。
+      导语段（承转句之前）→ `## 会议概况`
+    返回转换后的文本；未命中承转句时原样返回。
+    """
+    lines = text.splitlines()
+    # PDF 提取残留清理：页码行（「— 2—」「- 2 -」）会插进正文中间把一句话劈成两半，
+    # 让「（一）会议分别听取了…」这类行首句式匹配不上（实测太仓 PDF 原件）。
+    # 只清独立成行的页码，不动正文里的破折号。
+    page_no_re = re.compile(r"^\s*[—\-–]\s*\d{1,3}\s*[—\-–]\s*$")
+    lines = [ln for ln in lines if not page_no_re.match(ln)]
+    # 承转句：公文纪要的标志性句子，三种常见写法
+    turn_re = re.compile(r"^(会议(议定|决定)以下(事项|意见)|现将会议(议定|决定)事项(纪要)?如下)")
+    turn_idx = None
+    for i, ln in enumerate(lines):
+        if turn_re.match(ln.strip()):
+            turn_idx = i
+            break
+    if turn_idx is None:
+        return text
+
+    out = []
+    # 导语（承转句之前）单独成节；空行与明显杂讯行跳过
+    lead = [ln for ln in lines[:turn_idx] if ln.strip()]
+    if lead:
+        out.append("## 会议概况")
+        out.extend(lead)
+    out.append("## 会议议定事项")
+    item_re = re.compile(r"^\s*([一二三四五六七八九十]+)\s*、\s*(.+)$")
+    for ln in lines[turn_idx + 1:]:
+        m = item_re.match(ln)
+        if m:
+            # 一级议题 → 三级标题（保留「一、」原文，便于读者回指）
+            out.append(f"### {m.group(1)}、{m.group(2).strip()}")
+        else:
+            out.append(ln)
+    return "\n".join(out)
+
+
 def parse_md(text):
     blocks, table = [], None
     for raw in text.splitlines():
@@ -372,7 +441,9 @@ def split_sections(blocks):
     basic, sections, basic_table = {}, {}, False
     cur = None
     known = (set(ALL_SECTIONS) | set(GENERIC_SECTIONS) | set(MEETING_SUB_SECTIONS)
-             | set(LAYERED_REQUIRED) | set(LAYERED_OPTIONAL))
+             | set(LAYERED_REQUIRED) | set(LAYERED_OPTIONAL) | set(GOV_SECTIONS)
+             | set(_SECTIONS.get("gov_section_aliases", {}).get("会议议定事项", []))
+             | set(_SECTIONS.get("gov_section_aliases", {}).get("会议概况", [])))
     # 未识别的二级标题：必须记下来，不能静默丢弃。
     # 实测过的漏检形态：整篇只有一节被换成外来名字（如把「待定与开放问题」写成「风险分析」），
     # 这段内容会落进基本信息区，而「待定与开放问题」本身是可选节，于是既没缺节告警、
@@ -691,7 +762,7 @@ def parse_input(path):
             raise ValueError(
                 f"文本编码无法识别：{path.name} 不是 UTF-8/GBK/UTF-16 任一可识别编码，"
                 f"请转存为 UTF-8 后重试")
-        return parse_md(text)
+        return parse_md(normalize_gov_source(text))
     if suffix in (".srt", ".vtt"):
         try:
             return parse_srt(read_text_any(path))
@@ -767,6 +838,12 @@ def detect_kind(sections):
            ("核心结论", "关键要点", "内容详情", "受访者原话",
             "章节时间戳", "术语定义")):
         return "generic"
+    # 公文式纪要：以「会议议定事项」类章节为标志。必须在 formal/meeting 之前判，
+    # 否则会被 default 吞成 meeting——三份真实政府常务会纪要都只有这一节，
+    # 落到 meeting 会报「缺会议结论/会议内容」而 FAIL（实测）。
+    gov_markers = _KINDS.get("gov", {}).get("markers", [])
+    if sum(1 for k in gov_markers if k in sections) >= _KINDS.get("gov", {}).get("detect_min", 1):
+        return "gov"
     if any(k in sections for k in FORMAL_EXTRA):
         return "formal"
     return "meeting"
@@ -824,7 +901,10 @@ def validate(path, source_text=None, strict=False):
     else:
         ok("未识别章节", "全部二级标题均在模板章节表内")
     if not basic:
-        warn("基本信息", "未解析到字段行（材料可能未提供基本信息）")
+        # 公文式纪要的会议信息在导语里（「2026年10月29日，张伟市长主持召开…会议」），
+        # 不是「字段：值」形态，要求字段行会误报（实测三份真实常务会纪要全部命中）。
+        if kind != "gov":
+            warn("基本信息", "未解析到字段行（材料可能未提供基本信息）")
     else:
         ok_fields = GENERIC_BASIC_OK if is_generic else BASIC_FIELDS_OK
         unknown = [k for k in basic if k not in ok_fields]
@@ -839,8 +919,10 @@ def validate(path, source_text=None, strict=False):
     elif is_generic:
         need, kind_label = GENERIC_REQUIRED, _KINDS["generic"]["label"]
     else:
-        need = _kind_required("formal" if is_formal else "meeting")
-        kind_label = _KINDS["formal" if is_formal else "meeting"]["label"]
+        # 按 kind 直接取，不要再写成「formal 否则 meeting」——那不是二选一，
+        # gov 落进 meeting 分支就会报「缺会议结论/会议内容」而 FAIL（实测三份真实公文稿）。
+        need = _kind_required(kind)
+        kind_label = _KINDS[kind]["label"]
     missing = [s for s in need if not section_text(sections.get(s, []))]
     if missing:
         bad("必需节齐备", f"[{kind_label}] 缺：" + "、".join(missing))
@@ -934,6 +1016,57 @@ def validate(path, source_text=None, strict=False):
             bad("要点句式", "以下条目是讨论句式而非结论：" + "；".join(bad_lines[:3]))
         else:
             ok("要点句式", f"{len(points)} 条要点无讨论句式")
+    elif kind == "gov":
+        # 公文式纪要：不设独立决策节与待办表。改查三件公文骨架的事：
+        #   ① 每条议题的「（一）」是否为结论句（会议听取了/原则同意/会议议定…）——
+        #      这是公文纪要唯一的硬骨架，缺了说明写成了记叙文；
+        #   ② 是否有「〈单位〉要…/由〈单位〉牵头」把分工落到主体——公文没有 owner 列；
+        #   ③ 若材料含出席名单，「出席：」应在正文之后（GB/T 9704-2012 §10.3）。
+        body_gov = section_text(sections.get("会议议定事项", []))
+        # 逐议题检查，不是「全文有没有结论句」——只看总数时，只要有一条合规就放行，
+        # 其余议题写成记叙文也能过（实测：把一条改成「XX介绍了情况」仍判 PASS）。
+        # 公文纪要的硬骨架是「每个议题下都有结论句」，所以按 ### 切块逐个判。
+        gov_items = re.split(r"(?m)^###\s*", body_gov)
+        items_bad, items_total = [], 0
+        for blk in gov_items:
+            if not blk.strip():
+                continue
+            items_total += 1
+            # 先看行首「（一）」句式；不够再退到「议题块内任意位置有结论词」——
+            # 真实纪要的结论位置并不固定（见 GOV_VERDICT_ANY_RE 注释）。
+            if not any(GOV_VERDICT_RE.match(ln.strip()) for ln in blk.splitlines()) \
+                    and not GOV_VERDICT_ANY_RE.search(blk):
+                title = blk.splitlines()[0][:20] if blk.splitlines() else "?"
+                items_bad.append(title)
+        verdicts = [ln for ln in body_gov.splitlines() if GOV_VERDICT_RE.match(ln.strip())]
+        assigns = GOV_ASSIGN_RE.findall(body_gov)
+        if items_total and items_bad:
+            bad("议定事项句式", f"{len(items_bad)}/{items_total} 个议题下未见"
+                               "「（一）会议听取了/原则同意/会议议定…」类结论句（写成记叙文）："
+                               + "；".join(items_bad[:3]))
+        elif verdicts:
+            ok("议定事项句式", f"{items_total} 个议题共 {len(verdicts)} 条结论句")
+        elif not items_total:
+            # 没切成 ### 时退回全文判据（单议题或未按「一、」分条的稿）
+            if not verdicts:
+                bad("议定事项句式", "「会议议定事项」内未见「（一）会议听取了/原则同意/会议议定…」"
+                                   "类结论句：公文纪要的结论嵌在议题条内，缺这个说明写成了记叙文")
+            else:
+                ok("议定事项句式", f"{len(verdicts)} 条议题结论句")
+        if assigns:
+            ok("承办分工", f"{len(assigns)} 处「单位+要/牵头」式承办句")
+        else:
+            warn("承办分工", "未检出「〈单位〉要…」或「由〈单位〉牵头」式承办句："
+                            "公文纪要靠这种行文承载分工，没有 owner 列")
+        # 出席名单位置：国标要求在正文或附件说明下空一行之后
+        full_gov = "\n".join(section_text(v) for v in sections.values()) + "\n".join(
+            f"{k}：{v}" for k, v in basic.items())
+        pos_attend = full_gov.find("出席：")
+        if pos_attend > 0 and pos_attend < len(full_gov) // 2:
+            warn("出席位置", "「出席：」出现在正文前半部分；GB/T 9704-2012 §10.3 要求在"
+                            "正文或附件说明下空一行之后编排")
+        elif pos_attend > 0:
+            ok("出席位置", "出席名单位于正文之后")
     elif "关键决策" not in sections:
         # 无决策时整节删除是合法形态（2026-11-22 起）：章节计划是上限不是配额，
         # 讨论型会议本来就不产出决策，留一个空标题只是占位噪音（对照 silverstein/minutes
@@ -1780,6 +1913,40 @@ def selftest():
         good_clean = not any(r[0] in ("FAIL", "WARN") and r[1] == "决策锚点" for r in res_g)
         print(f"[{'PASS' if good_clean else 'FAIL'}] 锚点正确时不得报决策锚点")
         ok &= good_clean
+
+        # 公文式纪要：真实政府常务会形态必须先被识别成 gov、并判 complete，
+        # 不能落进 meeting 骨架报「缺会议结论/会议内容」。样本取自常熟市政府
+        # 第71次常务会议纪要（公开件）的正文骨架。
+        gov_doc = (
+            "2026年10月29日，张伟市长主持召开市政府第71次常务会议，听取安全生产工作情况的汇报。\n"
+            "会议议定以下事项：\n"
+            "一、听取关于安全生产工作情况的汇报\n"
+            "（一）会议听取了莫城街道关于安全生产工作情况的汇报。\n"
+            "（二）莫城街道要深化安全生产建设，持续加大排查整治力度。\n"
+            "二、审议《常熟市太湖综合治理三年行动方案》\n"
+            "（一）原则同意《常熟市太湖综合治理三年行动方案》。\n"
+            "（二）市污防办要发挥好常态化调度作用，各业务部门要严格对照落实。\n"
+            "会议还研究了其他事项。\n")
+        gp2 = Path(td) / "gov_style.md"
+        gp2.write_text(gov_doc, encoding="utf-8")
+        rc_g, res_g2 = validate(gp2)
+        gov_kind_ok = any(r[0] == "PASS" and "公文式纪要" in r[2] for r in res_g2)
+        print(f"[{'PASS' if gov_kind_ok else 'FAIL'}] 公文式纪要应被识别为 gov 骨架（exit={rc_g}）")
+        ok &= gov_kind_ok
+        gov_pass = rc_g == 0
+        print(f"[{'PASS' if gov_pass else 'FAIL'}] 规范公文纪要应判 PASS")
+        ok &= gov_pass
+
+        # 反向：议题条内没有结论句（写成记叙文）必须被判 FAIL
+        gov_bad = gov_doc.replace(
+            "（一）会议听取了莫城街道关于安全生产工作情况的汇报。",
+            "（一）莫城街道介绍了安全生产工作情况。")
+        gp3 = Path(td) / "gov_bad.md"
+        gp3.write_text(gov_bad, encoding="utf-8")
+        rc_gb, res_gb = validate(gp3)
+        caught_gb = any(r[0] == "FAIL" and r[1] == "议定事项句式" for r in res_gb)
+        print(f"[{'PASS' if caught_gb else 'FAIL'}] 议题条缺结论句应被判 FAIL")
+        ok &= caught_gb
 
         # 未识别的二级标题必须被点名：静默吞掉会让「这一节整段不见」以 PASS 交出。
         # 反例用「把待定与开放问题改写成风险分析」——它落在可选节位置，缺节告警不会触发，
